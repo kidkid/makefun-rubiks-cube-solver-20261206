@@ -427,12 +427,11 @@ function buildSlicePermMove(): Uint16Array {
 
 // ------------------------------------------------------------- pruning tables
 // BFS depths from the solved coordinate; each is an admissible heuristic.
-function buildPrun(moveTable: Uint16Array, nStates: number, moves: number[]): Int8Array {
+function buildPrun(moveTable: Uint16Array, nStates: number, moves: number[], roots: number[] = [0]): Int8Array {
   const prun = new Int8Array(nStates).fill(-1);
-  prun[0] = 0;
   const q = new Int32Array(nStates);
   let qh = 0, qt = 0;
-  q[qt++] = 0;
+  for (const r of roots) { prun[r] = 0; q[qt++] = r; }
   while (qh < qt) {
     const s = q[qh++];
     const d = prun[s] + 1;
@@ -445,6 +444,31 @@ function buildPrun(moveTable: Uint16Array, nStates: number, moves: number[]): In
   return prun;
 }
 const ALL_MOVES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+
+// Combined pair pruning table for phase 2: BFS over (coordA, coordB) pairs
+// under the G1 moves. The pair distance is >= max of the two single
+// distances and often strictly greater, so it steers phase-2 IDA* much
+// harder than the three separate tables. 40320*24 = 967,680 states.
+function buildPairPrun(moveA: Uint16Array, nA: number, moveB: Uint16Array, nB: number, moves: number[]): Int8Array {
+  const N = nA * nB;
+  const prun = new Int8Array(N).fill(-1);
+  prun[0] = 0;
+  const q = new Int32Array(N);
+  let qh = 0, qt = 0;
+  q[qt++] = 0;
+  while (qh < qt) {
+    const s = q[qh++];
+    const d = prun[s] + 1;
+    const a = (s / nB) | 0;
+    const b = s % nB;
+    const ab = a * 18, bb = b * 18;
+    for (const m of moves) {
+      const ns = moveA[ab + m] * nB + moveB[bb + m];
+      if (prun[ns] < 0) { prun[ns] = d; q[qt++] = ns; }
+    }
+  }
+  return prun;
+}
 
 // Combined twist+flip pruning table (2187 x 2048). The separate twist/flip
 // tables only reach depth ~6-7, so their max is too weak to steer phase 1;
@@ -485,6 +509,8 @@ let TF_PRUN: Int8Array;
 let CP_PRUN: Int8Array;
 let EP_PRUN: Int8Array;
 let SP_PRUN: Int8Array;
+let CPSP_PRUN: Int8Array;
+let EPSP_PRUN: Int8Array;
 function initTables(): void {
   TWIST_MOVE = buildTwistMove();
   FLIP_MOVE = buildFlipMove();
@@ -492,11 +518,13 @@ function initTables(): void {
   CP_MOVE = buildCpMove();
   EP_MOVE = buildEpMove();
   SP_MOVE = buildSlicePermMove();
-  SLICE_PRUN = buildPrun(SLICE_MOVE, 11880, ALL_MOVES);
+  SLICE_PRUN = buildPrun(SLICE_MOVE, 11880, ALL_MOVES, Array.from({ length: 24 }, (_, i) => i));
   TF_PRUN = buildTwistFlipPrun();
   CP_PRUN = buildPrun(CP_MOVE, 40320, G1_MOVES);
   EP_PRUN = buildPrun(EP_MOVE, 40320, G1_MOVES);
   SP_PRUN = buildPrun(SP_MOVE, 24, G1_MOVES);
+  CPSP_PRUN = buildPairPrun(CP_MOVE, 40320, SP_MOVE, 24, G1_MOVES);
+  EPSP_PRUN = buildPairPrun(EP_MOVE, 40320, SP_MOVE, 24, G1_MOVES);
 }
 
 // ------------------------------------------------------------------- search
@@ -538,8 +566,16 @@ const h1 = (tw: number, fl: number, sl: number): number => {
   return a > c ? a : c;
 };
 const h2 = (cp: number, ep: number, sp: number): number => {
-  const a = CP_PRUN[cp], b = EP_PRUN[ep], c = SP_PRUN[sp];
-  return a > b ? (a > c ? a : c) : (b > c ? b : c);
+  let m = CP_PRUN[cp];
+  const b = EP_PRUN[ep];
+  if (b > m) m = b;
+  const c = SP_PRUN[sp];
+  if (c > m) m = c;
+  const d = CPSP_PRUN[cp * 24 + sp];
+  if (d > m) m = d;
+  const e = EPSP_PRUN[ep * 24 + sp];
+  if (e > m) m = e;
+  return m;
 };
 
 // Phase 2: solve inside G1. Writes the phase-2 moves into p2; returns true
@@ -581,7 +617,7 @@ function dfs2(cp: number, ep: number, sp: number, depth: number, maxDepth: numbe
 // reported at its shortest phase-1 depth. Returns false when onG1 asks to
 // stop enumerating (solution good enough, or budget exhausted).
 function enumG1(c: Cube, tw: number, fl: number, sl: number, depth: number, limit: number, prev: number, prevPrev: number, onG1: (p1: number[], cp: number, ep: number, sp: number) => boolean): boolean {
-  if (tw === 0 && fl === 0 && sl === 0) {
+  if (tw === 0 && fl === 0 && sl < 24) {
     if (depth === limit) return onG1([...path1], cpPermOf(c), epUDOf(c), slicePermOf(c));
     return true; // reached G1 early: reported in an earlier round; do not descend
   }
@@ -624,7 +660,7 @@ function enumG1(c: Cube, tw: number, fl: number, sl: number, depth: number, limi
 // Phase-1 IDA*: the shortest path to G1 (up to maxD moves), or null.
 function phase1Shortest(tw0: number, fl0: number, sl0: number, maxD: number): number[] | null {
   const dfs = (tw: number, fl: number, sl: number, depth: number, limit: number, prev: number, prevPrev: number): boolean => {
-    if (tw === 0 && fl === 0 && sl === 0) return true;
+    if (tw === 0 && fl === 0 && sl < 24) return true;
     if (depth === limit) return false;
     const rem = limit - depth;
     if (h1(tw, fl, sl) > rem) return false;
@@ -688,15 +724,15 @@ function phase2IDA(cp: number, ep: number, sp: number, maxCap: number, prev: num
 // wall scores nothing at all. So the work is capped twice: a per-cube cap
 // and a whole-run cap, and any cube the search cannot finish inside its
 // budget falls back to the guaranteed layer-by-layer solver below.
-const TOTAL_NODE_BUDGET = 12_000_000; // whole run, all 10 cubes
-const PER_CUBE_NODES = 3_000_000;
-const STEP1_NODES = 600_000;
-const ENUM_NODES = 600_000;
-const PER_STATE_NODES = 600_000; // cap for completing one G1 state
-const MAX_COLLECT = 1500;
+const TOTAL_NODE_BUDGET = 80_000_000; // whole run, all 10 cubes
+const PER_CUBE_NODES = 8_000_000;
+const STEP1_NODES = 8_000_000;
+const ENUM_NODES = 1_500_000;
+const PER_STATE_NODES = 8_000_000; // cap for completing one G1 state
+const MAX_COLLECT = 3000;
 const MAX_P1 = 13; // G1 is always reachable within 12 moves; 13 gives slack
 const MAX_P2 = 18; // a G1 state is always solvable within 18 moves
-const TOP_IDA_STATES = 60; // most promising states get a full phase-2 IDA*
+const TOP_IDA_STATES = 80; // most promising states get a full phase-2 IDA*
 
 function solveCube(facelets: string): number[] {
   const start = fromFacelets(facelets);
@@ -846,7 +882,7 @@ export {
   moveName, parseMove, solveFallback, nodesUsed, phase1Shortest, phase2IDA,
   phase2First,
   TWIST_MOVE, FLIP_MOVE, SLICE_MOVE, CP_MOVE, EP_MOVE, SP_MOVE,
-  SLICE_PRUN, TF_PRUN, CP_PRUN, EP_PRUN, SP_PRUN,
+  SLICE_PRUN, TF_PRUN, CP_PRUN, EP_PRUN, SP_PRUN, CPSP_PRUN, EPSP_PRUN,
   CDEST, CDELTA, EDEST, EDELTA,
 };
 export const __tables = (): void => initTables();
